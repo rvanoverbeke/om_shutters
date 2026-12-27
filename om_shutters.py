@@ -6,7 +6,7 @@ import os
 import pytz
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from suntime import Sun, SunTimeException
 
 from sdk import OpenMoticsApi
@@ -19,6 +19,8 @@ HISTORY_FILE = os.path.join(dir_path, "history.json")
 LOG_FILE = os.path.join(dir_path, "openmotics.log")
 HTML_FILE = "/var/www/html/index.html"
 SLEEP_BETWEEN_SHUTTERS = 3
+# Shutters go up at civil twilight: the sun is 6 degrees below the horizon (90 + 6)
+CIVIL_TWILIGHT_ZENITH = 96
 
 
 class OpenMoticsShutter(object):
@@ -55,8 +57,8 @@ class OpenMoticsShutter(object):
         self.om_host = credentials.get("om_host")
 
         location = cfg.get("location", {})
-        self.latitude = int(location.get("latitude", "0"))
-        self.longitude = int(location.get("longitude", "0"))
+        self.latitude = float(location.get("latitude", "0"))
+        self.longitude = float(location.get("longitude", "0"))
 
         self.shutters = cfg.get("shutters", {})
         christmas = cfg.get("christmas", {})
@@ -200,10 +202,6 @@ class OpenMoticsShutter(object):
         blinds_to_shut = []
 
         is_sunset = sunset_dt <= local_now_dt
-        if not is_sunset:
-            self.logger.debug("Sun hasn't set yet. Skipping...")
-            return blinds_to_shut
-
         for room, (up, down, auto_up, auto_down, earliest_up, latest_down) in self.shutters.items():
             self.logger.debug("Checking if shutter in room [{}] needs to be shut".format(room))
             if not auto_down:
@@ -220,6 +218,9 @@ class OpenMoticsShutter(object):
                 self.logger.info("[{}] - Should be shut on {}.".format(room, latest_down_dt))
                 blinds_to_shut.append((room, down))
                 continue
+            if not is_sunset:
+                self.logger.debug("[{}] - Sun hasn't set yet. Skipping...".format(room))
+                continue
             self.logger.info("[{}] - Should be shut".format(room))
             blinds_to_shut.append((room, down))
         return blinds_to_shut
@@ -231,27 +232,27 @@ class OpenMoticsShutter(object):
 
         sun = Sun(self.latitude, self.longitude)
 
-        # Get today's sunrise and sunset in UTC
-        sunrise_dt = sun.get_sunrise_time()
-        sunset_dt = sun.get_sunset_time()
+        # Get today's start of civil twilight and sunset in UTC
+        twilight_delta = sun.get_sun_timedelta(local_now_dt, pytz.utc, is_rise_time=True,
+                                               zenith=CIVIL_TWILIGHT_ZENITH)
+        if twilight_delta is None:
+            raise SunTimeException("No civil twilight on this location today")
+        sunrise_dt = datetime.combine(local_now_dt, dt_time(tzinfo=pytz.utc)) + twilight_delta
+        sunset_dt = sun.get_sunset_time(local_now_dt)
 
-        # Make sure sunset/sunrise are set to current day
+        # suntime can return a sunset that is a day off, make sure it is set to the current day
         current_date = datetime(local_now_dt.year, local_now_dt.month, local_now_dt.day)
         sunset_date = datetime(sunset_dt.year, sunset_dt.month, sunset_dt.day)
-        sunrise_date = datetime(sunrise_dt.year, sunrise_dt.month, sunrise_dt.day)
         if current_date != sunset_date:
             offset = current_date - sunset_date
             sunset_dt += offset
-        if current_date != sunrise_date:
-            offset = current_date - sunrise_date
-            sunrise_date += offset
 
         self.logger.info("Local time: {}".format(local_now_dt))
-        self.logger.info("Sunrise: {}".format(sunrise_dt))
+        self.logger.info("Sunrise (civil twilight): {}".format(sunrise_dt))
         self.logger.info("Sunset {}".format(sunset_dt))
 
         html_out.append("Local time: {}".format(local_now_dt))
-        html_out.append("Sunrise: {}".format(sunrise_dt))
+        html_out.append("Sunrise (civil twilight): {}".format(sunrise_dt))
         html_out.append("Sunset {}".format(sunset_dt))
 
         blinds_to_shut = self._find_blinds_to_shut(sunset_dt, local_now_dt)
